@@ -1,0 +1,34 @@
+---
+- name: Get NBA schedule
+  hosts: localhost
+  gather_facts: false
+
+  tasks:
+    - name: Fetch ESPN scoreboard
+      ansible.builtin.uri:
+        url: https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard
+        method: GET
+        return_content: true
+        status_code: 200
+        timeout: 30
+      register: espn
+
+    - name: Initialize game list
+      ansible.builtin.set_fact:
+        nba_games: []
+
+    - name: Extract game information
+      ansible.builtin.set_fact:
+        nba_games: >-
+          {{ nba_games + [{
+            'matchup': item.get('name', 'Unknown'),
+            'start_utc': item.get('date', ''),
+            'status': item.get('status', {}).get('type', {}).get('description', 'Unknown')
+          }] }}
+      loop: "{{ espn.json.events | default([]) }}"
+
+    - name: Return compact results to AO
+      ansible.builtin.set_stats:
+        data:
+          nba_games: "{{ nba_games }}"
+        per_host: false
