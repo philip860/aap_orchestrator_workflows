@@ -9,21 +9,27 @@
       ssh_authentication_failed: >-
         Check the AAP Machine credential username and private key, the target
         account's authorized_keys, and the SSH server authentication policy.
+
       host_unreachable: >-
         Check DNS, routing, firewall rules, SSH port and service, and host key trust.
+
       os_probe_failed: >-
         Review the operating system fact task in the AAP job output and check
         the remote Python interpreter and connection settings.
+
       crypto_probe_failed: >-
         Review the discovery task results for failed crypto probes, sudo access,
         and required commands.
+
       baseline_review_required: >-
         Review this host against the baseline, including OS version, FIPS mode,
         crypto policy, and SSH service state.
+
       observation_missing: >-
         Review the AAP job output for missing host observations.
 
   tasks:
+
     - name: Validate discovery report input
       ansible.builtin.assert:
         that:
@@ -33,7 +39,24 @@
           - (pqc_report_input | default({})).get('hosts') is sequence
           - (pqc_report_input | default({})).get('hosts') is not string
           - (pqc_report_input | default({})).get('hosts') is not mapping
+          - "'baseline' in pqc_report_input"
+          - "'target_count' in pqc_report_input"
+          - "'scope_complete' in pqc_report_input"
         fail_msg: "Pass the discovery artifact as the pqc_report_input object."
+
+    - name: Validate host lists from updated discovery
+      ansible.builtin.assert:
+        that:
+          - item in pqc_report_input
+          - pqc_report_input[item] is sequence
+          - pqc_report_input[item] is not string
+          - pqc_report_input[item] is not mapping
+        fail_msg: "Discovery artifact must include a list named {{ item }}."
+      loop:
+        - analysis_hosts
+        - review_hosts
+        - config_gap_hosts
+        - ssh_auth_hosts
 
     - name: Initialize administrator findings
       ansible.builtin.set_fact:
@@ -62,8 +85,16 @@
           pqc_admin_report: >-
             {{ {
               'stage': 'discovery_triage',
-              'scope_complete': (pqc_report_input.scope_complete | default(false)),
+              'baseline': pqc_report_input.baseline,
+              'scope_complete': pqc_report_input.scope_complete,
+              'target_count': pqc_report_input.target_count,
               'finding_count': (pqc_admin_findings | length),
+
+              'analysis_hosts': pqc_report_input.analysis_hosts,
+              'review_hosts': pqc_report_input.review_hosts,
+              'config_gap_hosts': pqc_report_input.config_gap_hosts,
+              'ssh_auth_hosts': pqc_report_input.ssh_auth_hosts,
+
               'findings': pqc_admin_findings
             } }}
         per_host: false
