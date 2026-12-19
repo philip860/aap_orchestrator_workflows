@@ -1,0 +1,108 @@
+---
+- name: Evaluate PQC discovery results
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    pqc_expected_baseline: rhel9-ssh-mlkem-v1
+
+    pqc_ready_records: >-
+      {{ pqc_report_input.hosts
+         | selectattr('assessment', 'equalto', 'config_ready')
+         | list }}
+
+    pqc_gap_records: >-
+      {{ pqc_report_input.hosts
+         | selectattr('assessment', 'equalto', 'config_gap')
+         | list }}
+
+    pqc_review_records: >-
+      {{ pqc_report_input.hosts
+         | selectattr('assessment', 'in', ['unknown', 'manual_review'])
+         | list }}
+
+  tasks:
+    - name: Validate discovery artifact
+      ansible.builtin.assert:
+        that:
+          - pqc_report_input is defined
+          - pqc_report_input is mapping
+          - pqc_report_input.get('stage') == 'discovery'
+          - pqc_report_input.get('baseline') == pqc_expected_baseline
+          - pqc_report_input.get('hosts') is sequence
+          - pqc_report_input.get('hosts') is not string
+          - pqc_report_input.get('hosts') is not mapping
+        fail_msg: >-
+          Supply the PQC discovery artifact as pqc_report_input.
+
+    - name: Validate host records
+      ansible.builtin.assert:
+        that:
+          - item is mapping
+          - item.host is defined
+          - item.host is string
+          - item.host | length > 0
+          - item.assessment is defined
+          - item.assessment in ['config_ready', 'config_gap', 'unknown', 'manual_review']
+        fail_msg: "Invalid discovery record."
+      loop: "{{ pqc_report_input.hosts }}"
+      loop_control:
+        label: "{{ item.host | default('unknown') }}"
+
+    - name: Validate unique hosts and report coverage
+      ansible.builtin.assert:
+        that:
+          - >-
+            (pqc_report_input.hosts | map(attribute='host') | unique | list | length)
+            == (pqc_report_input.hosts | length)
+          - >-
+            (pqc_report_input.target_count | int)
+            == (pqc_report_input.hosts | length)
+        fail_msg: "Discovery report contains duplicate or missing host records."
+
+    - name: Initialize evaluation findings
+      ansible.builtin.set_fact:
+        pqc_findings: []
+
+    - name: Build findings for assessable hosts
+      ansible.builtin.set_fact:
+        pqc_findings: >-
+          {{ pqc_findings + [{
+            'host': item.host,
+            'assessment': item.assessment,
+            'crypto_policy': item.crypto_policy | default(''),
+            'recommended_action': (
+              'Review and enable the approved SSH ML-KEM configuration'
+              if item.assessment == 'config_gap'
+              else 'Verify SSH key exchange with a live connection'
+            )
+          }] }}
+      loop: "{{ pqc_ready_records + pqc_gap_records }}"
+      loop_control:
+        label: "{{ item.host }}"
+
+    - name: Publish evaluation results to AO
+      ansible.builtin.set_stats:
+        data:
+          pqc_evaluation: >-
+            {{ {
+              'stage': 'evaluation',
+              'baseline': pqc_expected_baseline,
+              'analysis_count': (
+                (pqc_ready_records | length) + (pqc_gap_records | length)
+              ),
+              'config_ready_count': pqc_ready_records | length,
+              'config_gap_count': pqc_gap_records | length,
+              'review_count': pqc_review_records | length,
+              'config_ready_hosts': pqc_ready_records | map(attribute='host') | list,
+              'config_gap_hosts': pqc_gap_records | map(attribute='host') | list,
+              'review_hosts': pqc_review_records | map(attribute='host') | list,
+              'findings': pqc_findings
+            } }}
+        per_host: false
+        aggregate: false
+
+    - name: Display evaluation findings
+      ansible.builtin.debug:
+        var: pqc_findings
