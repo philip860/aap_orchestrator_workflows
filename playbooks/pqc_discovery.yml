@@ -112,9 +112,26 @@
              else 'config_ready' if 'mlkem' in (pqc_evidence.sshd_kex | lower)
              else 'config_gap' }}
 
+    - name: Classify discovery issues for administrators
+      ansible.builtin.set_fact:
+        pqc_issue_code: >-
+          {{ 'ssh_authentication_failed'
+             if (os_probe.unreachable | default(false) | bool)
+                and 'permission denied' in (os_probe.msg | default('') | string | lower)
+             else 'host_unreachable' if (os_probe.unreachable | default(false) | bool)
+             else 'os_probe_failed' if not pqc_evidence.os
+             else 'crypto_probe_failed' if pqc_assessment == 'unknown'
+             else 'baseline_review_required' if pqc_assessment == 'manual_review'
+             else 'ssh_mlkem_not_configured' if pqc_assessment == 'config_gap'
+             else 'none' }}
+
     - name: Store compact observation
       ansible.builtin.set_fact:
-        pqc_observation: "{{ pqc_evidence | combine({'assessment': pqc_assessment}) }}"
+        pqc_observation: >-
+          {{ pqc_evidence | combine({
+            'assessment': pqc_assessment,
+            'issue_code': pqc_issue_code
+          }) }}
 
     - name: Initialize aggregate report
       ansible.builtin.set_fact:
@@ -125,7 +142,7 @@
       ansible.builtin.set_fact:
         pqc_records: >-
           {{ pqc_records + [hostvars[item].pqc_observation
-             | default({'host': item, 'assessment': 'unknown'})] }}
+             | default({'host': item, 'assessment': 'unknown', 'issue_code': 'observation_missing'})] }}
       loop: "{{ ansible_play_hosts_all }}"
       run_once: true
 
@@ -149,6 +166,11 @@
               'config_gap_count': (pqc_records | selectattr('assessment', 'equalto', 'config_gap') | list | length),
               'manual_review_count': (pqc_records | selectattr('assessment', 'equalto', 'manual_review') | list | length),
               'unknown_count': (pqc_records | selectattr('assessment', 'equalto', 'unknown') | list | length),
+              'ssh_auth_hosts': (
+                pqc_records
+                | selectattr('issue_code', 'equalto', 'ssh_authentication_failed')
+                | map(attribute='host') | list
+              ),
               'hosts': pqc_records
             } }}
         per_host: false

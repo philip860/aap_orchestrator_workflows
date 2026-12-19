@@ -1,0 +1,74 @@
+---
+- name: Report PQC discovery issues for administrators
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    pqc_actions:
+      ssh_authentication_failed: >-
+        Check the AAP Machine credential username and private key, the target
+        account's authorized_keys, and the SSH server authentication policy.
+      host_unreachable: >-
+        Check DNS, routing, firewall rules, SSH port and service, and host key trust.
+      os_probe_failed: >-
+        Review the operating system fact task in the AAP job output and check
+        the remote Python interpreter and connection settings.
+      crypto_probe_failed: >-
+        Review the discovery task results for failed crypto probes, sudo access,
+        and required commands.
+      baseline_review_required: >-
+        Review this host against the baseline, including OS version, FIPS mode,
+        crypto policy, and SSH service state.
+      observation_missing: >-
+        Review the AAP job output for missing host observations.
+
+  tasks:
+    - name: Validate discovery report input
+      ansible.builtin.assert:
+        that:
+          - pqc_report_input is defined
+          - (pqc_report_input | default({})) is mapping
+          - (pqc_report_input | default({})).get('stage') == 'discovery'
+          - (pqc_report_input | default({})).get('hosts') is sequence
+          - (pqc_report_input | default({})).get('hosts') is not string
+          - (pqc_report_input | default({})).get('hosts') is not mapping
+        fail_msg: "Pass the discovery artifact as the pqc_report_input object."
+
+    - name: Initialize administrator findings
+      ansible.builtin.set_fact:
+        pqc_admin_findings: []
+
+    - name: Build findings for hosts requiring investigation
+      ansible.builtin.set_fact:
+        pqc_admin_findings: >-
+          {{ pqc_admin_findings + [{
+            'host': item.host,
+            'assessment': item.assessment,
+            'issue_code': (item.issue_code | default('unclassified')),
+            'recommended_action': pqc_actions.get(
+              item.issue_code | default('unclassified'),
+              'Review this host in the AAP discovery job output.'
+            )
+          }] }}
+      loop: >-
+        {{ pqc_report_input.hosts
+           | selectattr('assessment', 'in', ['unknown', 'manual_review'])
+           | list }}
+
+    - name: Publish administrator report
+      ansible.builtin.set_stats:
+        data:
+          pqc_admin_report: >-
+            {{ {
+              'stage': 'discovery_triage',
+              'scope_complete': (pqc_report_input.scope_complete | default(false)),
+              'finding_count': (pqc_admin_findings | length),
+              'findings': pqc_admin_findings
+            } }}
+        per_host: false
+        aggregate: false
+
+    - name: Show administrator findings
+      ansible.builtin.debug:
+        var: pqc_admin_findings
