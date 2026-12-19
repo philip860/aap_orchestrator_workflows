@@ -1,6 +1,6 @@
 ---
 - name: Discover SSH cryptography on the PQC lab systems
-  hosts: pqc_lab
+  hosts: all
   gather_facts: false
   strategy: linear
   vars:
