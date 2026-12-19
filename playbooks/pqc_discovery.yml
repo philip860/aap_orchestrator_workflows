@@ -3,11 +3,13 @@
   hosts: all
   gather_facts: false
   strategy: linear
+
   vars:
     pqc_expected_host_count: 3
     pqc_baseline: rhel9-ssh-mlkem-v1
 
   tasks:
+
     - name: Read operating system facts
       ansible.builtin.setup:
         gather_subset:
@@ -24,6 +26,7 @@
       ignore_errors: true
       ignore_unreachable: true
       block:
+
         - name: Read system crypto policy
           ansible.builtin.command:
             argv: [update-crypto-policies, --show]
@@ -87,9 +90,96 @@
           sshd_rc: "{{ sshd_probe.rc | default(1) }}"
           sshd_kex: >-
             {{ sshd_probe.stdout_lines | default([])
-               | select('match', '^kexalgorithms ') | list | first | default('') }}
+               | select('match', '^kexalgorithms ')
+               | list | first | default('') }}
           sshd_service: "{{ service_probe.stdout | default('') | trim }}"
           client_mlkem_supported: >-
             {{ ('mlkem' in (client_probe.stdout | default('') | lower))
                if client_probe.rc | default(1) == 0 else none }}
           openssl: "{{ openssl_probe.stdout | default('') | trim }}"
+
+    # Assess each host against the RHEL 9 SSH pilot baseline
+
+    - name: Classify configuration for the RHEL 9 SSH pilot
+      ansible.builtin.set_fact:
+        pqc_assessment: >-
+          {{ 'unknown' if not pqc_evidence.os
+             else 'manual_review' if pqc_evidence.os != 'RedHat'
+             else 'manual_review' if pqc_evidence.os_major != '9'
+                  or not (pqc_evidence.os_version is version('9.8', '>='))
+             else 'unknown' if pqc_evidence.policy_rc | int != 0
+                  or pqc_evidence.fips_rc | int != 0
+                  or pqc_evidence.sshd_rc | int != 0
+                  or pqc_evidence.fips not in ['0', '1']
+                  or not pqc_evidence.sshd_kex
+                  or not pqc_evidence.sshd_service
+             else 'manual_review' if pqc_evidence.fips == '1'
+                  or pqc_evidence.sshd_service != 'active'
+                  or pqc_evidence.crypto_policy not in ['DEFAULT', 'DEFAULT:PQ']
+             else 'config_ready' if 'mlkem' in (pqc_evidence.sshd_kex | lower)
+             else 'config_gap' }}
+
+    - name: Store compact observation
+      ansible.builtin.set_fact:
+        pqc_observation: >-
+          {{ pqc_evidence | combine({'assessment': pqc_assessment}) }}
+
+    # Aggregate results across all targeted hosts
+
+    - name: Initialize aggregate report
+      ansible.builtin.set_fact:
+        pqc_records: []
+      run_once: true
+
+    - name: Collect observations for all targeted hosts
+      ansible.builtin.set_fact:
+        pqc_records: >-
+          {{ pqc_records + [hostvars[item].pqc_observation
+             | default({'host': item, 'assessment': 'unknown'})] }}
+      loop: "{{ ansible_play_hosts_all }}"
+      run_once: true
+
+    # Publish structured artifacts for AAP and Automation Orchestrator
+
+    - name: Return discovery artifacts to AAP and AO
+      ansible.builtin.set_stats:
+        data:
+          pqc:
+            stage: discovery
+            baseline: "{{ pqc_baseline }}"
+            target_count: "{{ ansible_play_hosts_all | length }}"
+
+            scope_count_matches: >-
+              {{ (ansible_play_hosts_all | length)
+                 == (pqc_expected_host_count | int) }}
+
+            config_ready_count: >-
+              {{ pqc_records
+                 | selectattr('assessment', 'equalto', 'config_ready')
+                 | list | length }}
+
+            config_gap_count: >-
+              {{ pqc_records
+                 | selectattr('assessment', 'equalto', 'config_gap')
+                 | list | length }}
+
+            manual_review_count: >-
+              {{ pqc_records
+                 | selectattr('assessment', 'equalto', 'manual_review')
+                 | list | length }}
+
+            unknown_count: >-
+              {{ pqc_records
+                 | selectattr('assessment', 'equalto', 'unknown')
+                 | list | length }}
+
+            hosts: "{{ pqc_records }}"
+
+        per_host: false
+        aggregate: false
+      run_once: true
+
+    - name: Show compact report
+      ansible.builtin.debug:
+        var: pqc_records
+      run_once: true
