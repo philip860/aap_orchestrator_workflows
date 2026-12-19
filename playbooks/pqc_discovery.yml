@@ -1,0 +1,95 @@
+---
+- name: Discover SSH cryptography on the PQC lab systems
+  hosts: pqc_lab
+  gather_facts: false
+  strategy: linear
+  vars:
+    pqc_expected_host_count: 3
+    pqc_baseline: rhel9-ssh-mlkem-v1
+
+  tasks:
+    - name: Read operating system facts
+      ansible.builtin.setup:
+        gather_subset:
+          - '!all'
+          - min
+        filter: ansible_distribution*
+      register: os_probe
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Collect read-only evidence on RHEL
+      when: os_probe.ansible_facts.ansible_distribution | default('') == 'RedHat'
+      become: true
+      ignore_errors: true
+      ignore_unreachable: true
+      block:
+        - name: Read system crypto policy
+          ansible.builtin.command:
+            argv: [update-crypto-policies, --show]
+          register: policy_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Read FIPS mode flag
+          ansible.builtin.command:
+            argv: [cat, /proc/sys/crypto/fips_enabled]
+          register: fips_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Read effective SSH server configuration on disk
+          ansible.builtin.command:
+            argv: [/usr/sbin/sshd, -T]
+          register: sshd_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          no_log: true
+
+        - name: Check SSH service state
+          ansible.builtin.command:
+            argv: [systemctl, is-active, sshd]
+          register: service_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Read local SSH client key exchange capabilities
+          ansible.builtin.command:
+            argv: [ssh, -Q, kex]
+          register: client_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Read OpenSSL version
+          ansible.builtin.command:
+            argv: [openssl, version]
+          register: openssl_probe
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+    - name: Normalize evidence without recording private key material
+      ansible.builtin.set_fact:
+        pqc_evidence:
+          host: "{{ inventory_hostname }}"
+          os: "{{ os_probe.ansible_facts.ansible_distribution | default('') }}"
+          os_version: "{{ os_probe.ansible_facts.ansible_distribution_version | default('') }}"
+          os_major: "{{ os_probe.ansible_facts.ansible_distribution_major_version | default('') }}"
+          crypto_policy: "{{ policy_probe.stdout | default('') | trim }}"
+          policy_rc: "{{ policy_probe.rc | default(1) }}"
+          fips: "{{ fips_probe.stdout | default('') | trim }}"
+          fips_rc: "{{ fips_probe.rc | default(1) }}"
+          sshd_rc: "{{ sshd_probe.rc | default(1) }}"
+          sshd_kex: >-
+            {{ sshd_probe.stdout_lines | default([])
+               | select('match', '^kexalgorithms ') | list | first | default('') }}
+          sshd_service: "{{ service_probe.stdout | default('') | trim }}"
+          client_mlkem_supported: >-
+            {{ ('mlkem' in (client_probe.stdout | default('') | lower))
+               if client_probe.rc | default(1) == 0 else none }}
+          openssl: "{{ openssl_probe.stdout | default('') | trim }}"
