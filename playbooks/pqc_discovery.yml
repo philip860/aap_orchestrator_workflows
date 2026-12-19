@@ -166,6 +166,22 @@
               'config_gap_count': (pqc_records | selectattr('assessment', 'equalto', 'config_gap') | list | length),
               'manual_review_count': (pqc_records | selectattr('assessment', 'equalto', 'manual_review') | list | length),
               'unknown_count': (pqc_records | selectattr('assessment', 'equalto', 'unknown') | list | length),
+              'review_count': (
+                pqc_records
+                | selectattr('assessment', 'in', ['unknown', 'manual_review'])
+                | list | length
+              ),
+              'analysis_count': (
+                pqc_records
+                | selectattr('assessment', 'in', ['config_ready', 'config_gap'])
+                | list | length
+              ),
+              'ssh_auth_count': (
+                pqc_records
+                | selectattr('issue_code', 'equalto', 'ssh_authentication_failed')
+                | list | length
+              ),
+
               'analysis_hosts': (
                 pqc_records
                 | selectattr('assessment', 'in', ['config_ready', 'config_gap'])
