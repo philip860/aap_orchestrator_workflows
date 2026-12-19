@@ -1,0 +1,216 @@
+---
+- name: Validate the approved PQC remediation scope
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  tasks:
+    - name: Require an approved, nonempty target list
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - pqc_apply | default(false) | bool
+          - pqc_baseline | default('') == 'rhel9-ssh-mlkem-v1'
+          - pqc_target_hosts is defined
+          - pqc_target_hosts is sequence
+          - pqc_target_hosts is not string
+          - pqc_target_hosts is not mapping
+          - pqc_target_hosts | length > 0
+        fail_msg: >-
+          Run with pqc_apply=true, the pilot baseline, and a nonempty
+          pqc_target_hosts list of approved inventory hostnames.
+
+    - name: Validate exact inventory hostnames
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+          - item in groups['all']
+          - item not in groups
+          - item not in ['localhost', '127.0.0.1']
+        fail_msg: "Each target must be an exact, unambiguous inventory hostname."
+      loop: "{{ pqc_target_hosts }}"
+
+    - name: Reject duplicate targets
+      ansible.builtin.assert:
+        that:
+          - (pqc_target_hosts | unique | list | length) == (pqc_target_hosts | length)
+        fail_msg: "The target list contains duplicate hosts."
+
+- name: Apply PQC policy and reboot approved hosts one at a time
+  hosts: "{{ pqc_target_hosts | default([]) }}"
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  become: true
+  tasks:
+    - name: Read operating system facts
+      ansible.builtin.setup:
+        gather_subset: ['!all', min]
+        filter: ansible_distribution*
+      register: os_probe
+
+    - name: Require the RHEL 9.8 or later pilot baseline
+      ansible.builtin.assert:
+        that:
+          - os_probe.ansible_facts.ansible_distribution == 'RedHat'
+          - (os_probe.ansible_facts.ansible_distribution_major_version | string) == '9'
+          - os_probe.ansible_facts.ansible_distribution_version is version('9.8', '>=')
+        fail_msg: "This host is outside the RHEL 9.8+ pilot baseline."
+
+    - name: Read FIPS mode
+      ansible.builtin.command:
+        argv: [cat, /proc/sys/crypto/fips_enabled]
+      register: fips_probe
+      changed_when: false
+
+    - name: Require non-FIPS mode for this pilot
+      ansible.builtin.assert:
+        that:
+          - fips_probe.stdout | trim == '0'
+        fail_msg: "FIPS-enabled hosts require separate review."
+
+    - name: Read the current crypto policy
+      ansible.builtin.command:
+        argv: [update-crypto-policies, --show]
+      register: policy_before
+      changed_when: false
+
+    - name: Require an approved starting policy
+      ansible.builtin.assert:
+        that:
+          - policy_before.stdout | trim in ['DEFAULT', 'DEFAULT:PQ']
+        fail_msg: "Unexpected crypto policy. Review this host manually."
+
+    - name: Confirm SSH is running before making changes
+      ansible.builtin.command:
+        argv: [systemctl, is-active, sshd]
+      changed_when: false
+
+    - name: Validate the existing SSH configuration
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -t]
+      changed_when: false
+
+    - name: Apply and validate the PQ policy before reboot
+      block:
+        - name: Enable DEFAULT:PQ when needed
+          ansible.builtin.command:
+            argv: [update-crypto-policies, --set, 'DEFAULT:PQ']
+          register: policy_change
+          when: policy_before.stdout | trim == 'DEFAULT'
+
+        - name: Read the configured policy
+          ansible.builtin.command:
+            argv: [update-crypto-policies, --show]
+          register: policy_after
+          changed_when: false
+
+        - name: Validate SSH configuration after the policy change
+          ansible.builtin.command:
+            argv: [/usr/sbin/sshd, -t]
+          changed_when: false
+
+        - name: Inspect SSH key exchange configuration
+          ansible.builtin.command:
+            argv: [/usr/sbin/sshd, -T]
+          register: sshd_before_reboot
+          changed_when: false
+          no_log: true
+
+        - name: Require the expected policy and ML-KEM configuration
+          ansible.builtin.assert:
+            that:
+              - policy_after.stdout | trim == 'DEFAULT:PQ'
+              - >-
+                'mlkem768x25519-sha256' in
+                (sshd_before_reboot.stdout | lower)
+            fail_msg: "Expected PQ policy or SSH ML-KEM configuration is missing."
+      rescue:
+        - name: Restore DEFAULT if this job changed the policy
+          ansible.builtin.command:
+            argv: [update-crypto-policies, --set, DEFAULT]
+          when: policy_change.changed | default(false)
+
+        - name: Stop before rebooting a host that failed validation
+          ansible.builtin.fail:
+            msg: >-
+              PQC staging failed. Review the job output and current policy
+              before retrying. No reboot was requested for this host.
+
+    - name: Reboot and wait for the host to respond
+      ansible.builtin.reboot:
+        msg: "Approved PQC policy remediation reboot"
+        connect_timeout: 10
+        reboot_timeout: 900
+        post_reboot_delay: 15
+      register: reboot_result
+
+    - name: Wait for the Ansible SSH connection to become usable
+      ansible.builtin.wait_for_connection:
+        connect_timeout: 10
+        sleep: 5
+        timeout: 600
+      become: false
+
+    - name: Wait for the SSH service to become active
+      ansible.builtin.command:
+        argv: [systemctl, is-active, sshd]
+      register: sshd_service
+      changed_when: false
+      retries: 30
+      delay: 5
+      until: sshd_service.rc == 0 and sshd_service.stdout | trim == 'active'
+
+    - name: Read the policy after reboot
+      ansible.builtin.command:
+        argv: [update-crypto-policies, --show]
+      register: final_policy
+      changed_when: false
+
+    - name: Inspect SSH key exchange configuration after reboot
+      ansible.builtin.command:
+        argv: [/usr/sbin/sshd, -T]
+      register: final_sshd
+      changed_when: false
+      no_log: true
+
+    - name: Verify the post-reboot configuration
+      ansible.builtin.assert:
+        that:
+          - final_policy.stdout | trim == 'DEFAULT:PQ'
+          - "'mlkem768x25519-sha256' in (final_sshd.stdout | lower)"
+        fail_msg: >-
+          Post-reboot policy or SSH ML-KEM validation failed.
+          Review the host before retrying.
+
+    - name: Record the successful remediation
+      ansible.builtin.set_fact:
+        pqc_remediation_result:
+          host: "{{ inventory_hostname }}"
+          policy_before: "{{ policy_before.stdout | trim }}"
+          policy_after: "{{ final_policy.stdout | trim }}"
+          policy_changed: "{{ policy_change.changed | default(false) }}"
+          rebooted: "{{ reboot_result.rebooted }}"
+          ssh_available: true
+          sshd_active: true
+          mlkem_configured: true
+
+- name: Publish the remediation report to AO
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Return remediation artifacts
+      ansible.builtin.set_stats:
+        data:
+          pqc_remediation: >-
+            {{ {
+              'stage': 'remediated',
+              'baseline': pqc_baseline,
+              'target_count': pqc_target_hosts | length,
+              'hosts': (pqc_target_hosts
+                | map('extract', hostvars, 'pqc_remediation_result') | list)
+            } }}
+        per_host: false
+        aggregate: false
